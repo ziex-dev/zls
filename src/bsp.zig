@@ -188,7 +188,7 @@ pub fn loadBuildConfiguration(
         },
     };
 
-    if (!term.success()) {
+    if (!term.eql(.{ .exited = 0 })) {
         const stderr_msg_prefix = if (stderr.bufferedLen() > 0) " with stderr:\n" else "";
         log.err("{s} in {qf} {f}{s}{s}\ncommand:\n{f}", .{ protocol_name, build_root, term, stderr_msg_prefix, stderr.buffered(), cmd });
         return error.AlreadyReported;
@@ -734,9 +734,9 @@ pub const BuildOnSave = struct {
     pub const FileWatchSupport = union(enum) {
         supported,
         /// https://codeberg.org/ziglang/zig/issues/37236
-        is_windows: if (builtin.os.tag == .windows) void else noreturn,
-        invalid_linux_kernel_version: if (builtin.os.tag == .linux) @FieldType(std.os.linux.utsname, "release") else noreturn,
-        unsupported_linux_kernel_version: if (builtin.os.tag == .linux) std.SemanticVersion else noreturn,
+        is_windows: if (builtin.target.os.tag == .windows) void else noreturn,
+        invalid_linux_kernel_version: if (builtin.target.os.tag == .linux) @FieldType(std.os.linux.utsname, "release") else noreturn,
+        unsupported_linux_kernel_version: if (builtin.target.os.tag == .linux) std.SemanticVersion else noreturn,
 
         /// std.build.Watch requires `AT_HANDLE_FID` which is Linux 6.5+
         /// https://github.com/ziglang/zig/issues/20720
@@ -747,9 +747,9 @@ pub const BuildOnSave = struct {
             _ = runtime_zig_version;
 
             // https://codeberg.org/ziglang/zig/issues/37236
-            if (builtin.os.tag == .windows) return .is_windows;
+            if (builtin.target.os.tag == .windows) return .is_windows;
 
-            if (builtin.os.tag == .linux) blk: {
+            if (builtin.target.os.tag == .linux) blk: {
                 var utsname: std.os.linux.utsname = undefined;
                 std.debug.assert(std.os.linux.uname(&utsname) == 0);
                 const unparsed_version = std.mem.sliceTo(&utsname.release, 0);
@@ -981,7 +981,7 @@ pub const BuildOnSave = struct {
             else => |e| return log.err("failed to await {s} in {qf}: {t}", .{ protocol_name, build_root, e }),
         };
 
-        if (term.success()) return;
+        if (term.eql(.{ .exited = 0 })) return;
 
         const stderr_msg_prefix = if (stderr.bufferedLen() > 0) " with stderr:\n" else "";
         log.err("{s} in {qf} {f}{s}{s}", .{ protocol_name, build_root, term, stderr_msg_prefix, stderr.buffered() });

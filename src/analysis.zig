@@ -469,7 +469,7 @@ pub fn firstParamIs(
     if (resolved_type.isMetaType()) return false;
 
     const deref_type = deref: switch (resolved_type.data) {
-        .pointer => |info| switch (info.size) {
+        .pointer => |info| switch (info.flags.size) {
             .one, .c => info.elem_ty.*,
             .many, .slice => return false,
         },
@@ -481,7 +481,7 @@ pub fn firstParamIs(
     };
 
     const deref_expected_type = switch (expected_type.data) {
-        .pointer => |info| switch (info.size) {
+        .pointer => |info| switch (info.flags.size) {
             .one, .c => info.elem_ty.*,
             .many, .slice => return false,
         },
@@ -564,15 +564,24 @@ pub fn getVariableSignature(
             var members_source: std.ArrayList(u8) = .empty;
 
             for (container_decl.ast.members) |member| {
-                const member_line_start = offsets.lineLocUntilIndex(tree.source, tree.tokenStart(tree.firstToken(member))).start;
-
-                const member_source_indented = switch (tree.nodeTag(member)) {
+                switch (tree.nodeTag(member)) {
                     .container_field_init,
                     .container_field_align,
                     .container_field,
-                    => tree.source[member_line_start..offsets.tokenToLoc(tree, ast.lastToken(tree, member)).end],
+                    => {},
+
                     else => continue,
-                };
+                }
+
+                const member_loc = offsets.nodeToLoc(tree, member);
+                const member_source = offsets.locToSlice(tree.source, member_loc);
+
+                const line_loc = offsets.lineLocUntilIndex(tree.source, member_loc.start);
+                const prefix = tree.source[line_loc.start..member_loc.start];
+                const indent = std.mem.findNone(u8, prefix, " \t") orelse prefix.len;
+
+                const member_source_indented = try std.mem.concat(arena, u8, &.{ prefix[0..indent], member_source });
+
                 try members_source.append(arena, '\n');
                 try members_source.appendSlice(arena, try trimCommonIndentation(arena, member_source_indented, 4));
                 try members_source.append(arena, ',');
@@ -773,18 +782,19 @@ pub fn resolveFieldAccessBinding(analyser: *Analyser, lhs_binding: Binding, fiel
         return .{ .type = t, .is_const = true };
 
     // If we are accessing a pointer type, remove one pointerness level :)
-    const left_type = (try analyser.resolveDerefType(lhs)) orelse lhs;
+    const left_binding = (try analyser.resolveDerefBinding(lhs)) orelse lhs_binding;
+    const left_type = left_binding.type;
 
     if (try analyser.resolvePropertyType(left_type, field_name)) |t|
         return .{
             .type = t,
-            .is_const = lhs_binding.is_const,
+            .is_const = left_binding.is_const,
         };
 
     if (try left_type.lookupSymbol(analyser, field_name)) |child|
         return .{
             .type = try child.resolveType(analyser) orelse return null,
-            .is_const = if (left_type.is_type_val) child.isConst() else lhs_binding.is_const,
+            .is_const = if (left_type.is_type_val) child.isConst() else left_binding.is_const,
         };
 
     return null;
@@ -814,29 +824,18 @@ fn resolveGenericTypeInternal(
     return resolved;
 }
 
-fn findReturnStatementInternal(tree: *const Ast, body: Ast.Node.Index, already_found: *bool) ?Ast.Node.Index {
+fn findReturnStatement(tree: *const Ast, body: Ast.Node.Index) ?Ast.Node.Index {
     var result: ?Ast.Node.Index = null;
 
     var buffer: [2]Ast.Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, body) orelse return null;
 
     for (statements) |child_idx| {
-        if (tree.nodeTag(child_idx) == .@"return") {
-            if (already_found.*) return null;
-            already_found.* = true;
-            result = child_idx;
-            continue;
-        }
-
-        result = findReturnStatementInternal(tree, child_idx, already_found);
+        if (tree.nodeTag(child_idx) != .@"return") continue;
+        result = child_idx;
     }
 
     return result;
-}
-
-fn findReturnStatement(tree: *const Ast, body: Ast.Node.Index) ?Ast.Node.Index {
-    var already_found = false;
-    return findReturnStatementInternal(tree, body, &already_found);
 }
 
 /// if `func_type_param` is callable, returns an instance of the return type.
@@ -892,7 +891,7 @@ pub fn resolveOptionalUnwrap(analyser: *Analyser, optional: Type) error{OutOfMem
     switch (optional.data) {
         .optional => |child_ty| return try child_ty.instanceUnchecked(analyser),
         .pointer => |ptr| {
-            if (ptr.size == .c) return optional;
+            if (ptr.flags.size == .c) return optional;
             return null;
         },
         .ip_index => |payload| switch (analyser.ip.indexToKey(payload.type)) {
@@ -921,7 +920,7 @@ pub fn resolveOrelseType(analyser: *Analyser, lhs: Type, rhs: Type) error{OutOfM
 
 pub fn resolveAddressOf(analyser: *Analyser, is_const: bool, ty: Type) error{OutOfMemory}!Type {
     const elem_ty = try ty.typeOf(analyser);
-    const pointer_ty = try Type.createPointerType(analyser, .one, .none, is_const, elem_ty);
+    const pointer_ty = try Type.createPointerType(analyser, elem_ty, .none, .{ .size = .one, .is_const = is_const });
     return try pointer_ty.instanceUnchecked(analyser);
 }
 
@@ -1011,10 +1010,10 @@ pub fn resolveDerefBinding(analyser: *Analyser, pointer: Type) error{OutOfMemory
     if (pointer.is_type_val) return null;
 
     switch (pointer.data) {
-        .pointer => |info| switch (info.size) {
+        .pointer => |info| switch (info.flags.size) {
             .one, .c => return .{
                 .type = try info.elem_ty.instanceTypeVal(analyser) orelse return null,
-                .is_const = info.is_const,
+                .is_const = info.flags.is_const,
             },
             .many, .slice => return null,
         },
@@ -1131,10 +1130,9 @@ fn bracketAccessTypeFromIPIndex(analyser: *Analyser, ip_index: InternPool.Index)
         .pointer_type => |info| .{
             .data = .{
                 .pointer = .{
-                    .size = info.flags.size,
-                    .sentinel = info.sentinel,
-                    .is_const = info.flags.is_const,
                     .elem_ty = try analyser.allocType(try analyser.bracketAccessTypeFromIPIndex(info.elem_type)),
+                    .sentinel = info.sentinel,
+                    .flags = info.flags,
                 },
             },
             .is_type_val = true,
@@ -1148,7 +1146,7 @@ pub fn resolveBracketAccess(analyser: *Analyser, lhs_binding: Binding, rhs: Brac
     if (lhs.is_type_val) return null;
 
     const is_const = switch (lhs.data) {
-        .pointer => |info| info.is_const,
+        .pointer => |info| info.flags.is_const,
         else => lhs_binding.is_const,
     };
 
@@ -1196,7 +1194,7 @@ pub fn resolveBracketAccess(analyser: *Analyser, lhs_binding: Binding, rhs: Brac
                 break :elem info.elem_ty;
             },
         },
-        .pointer => |info| switch (info.size) {
+        .pointer => |info| switch (info.flags.size) {
             .one => switch (info.elem_ty.data) {
                 .tuple, .array => continue :elem info.elem_ty.data,
                 else => switch (rhs) {
@@ -1244,12 +1242,12 @@ pub fn resolveBracketAccess(analyser: *Analyser, lhs_binding: Binding, rhs: Brac
     switch (result) {
         .array => |elem_count| {
             const array_ty = try Type.createArrayType(analyser, elem_count, sentinel, elem_ty.*);
-            const pointer_ty = try Type.createPointerType(analyser, .one, .none, is_const, array_ty);
+            const pointer_ty = try Type.createPointerType(analyser, array_ty, .none, .{ .size = .one, .is_const = is_const });
             const pointer_instance = try pointer_ty.instanceUnchecked(analyser);
             return .{ .type = pointer_instance, .is_const = true };
         },
         .slice => {
-            const slice_ty = try Type.createPointerType(analyser, .slice, sentinel, is_const, elem_ty.*);
+            const slice_ty = try Type.createPointerType(analyser, elem_ty.*, sentinel, .{ .size = .slice, .is_const = is_const });
             const slice_instance = try slice_ty.instanceUnchecked(analyser);
             return .{ .type = slice_instance, .is_const = true };
         },
@@ -1261,7 +1259,7 @@ pub fn resolvePropertyType(analyser: *Analyser, ty: Type, name: []const u8) erro
         return null;
 
     switch (ty.data) {
-        .pointer => |info| switch (info.size) {
+        .pointer => |info| switch (info.flags.size) {
             .one => {
                 if (std.mem.eql(u8, "*", name)) {
                     return info.elem_ty.instanceTypeVal(analyser);
@@ -1274,13 +1272,14 @@ pub fn resolvePropertyType(analyser: *Analyser, ty: Type, name: []const u8) erro
                 }
 
                 if (std.mem.eql(u8, "ptr", name)) {
+                    var flags = info.flags;
+                    flags.size = .many;
                     return .{
                         .data = .{
                             .pointer = .{
-                                .size = .many,
-                                .sentinel = info.sentinel,
-                                .is_const = info.is_const,
                                 .elem_ty = info.elem_ty,
+                                .sentinel = info.sentinel,
+                                .flags = flags,
                             },
                         },
                         .is_type_val = false,
@@ -1903,9 +1902,10 @@ const BreakIterator = struct {
                             continue;
                         };
 
-                        if (it.label) |label| {
-                            const label_token = opt_label_token.unwrap() orelse continue;
-                            if (!std.mem.eql(u8, label, offsets.identifierTokenToNameSlice(tree, label_token))) continue;
+                        blk: {
+                            const label = it.label orelse break :blk;
+                            const label_token = opt_label_token.unwrap() orelse break :blk;
+                            if (!std.mem.eql(u8, label, offsets.identifierTokenToNameSlice(tree, label_token))) break :blk;
                             return operand;
                         }
 
@@ -2168,13 +2168,33 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
             const ptr_info = ast.fullPtrType(tree, node).?;
             const size = ptr_info.size;
             const is_const = ptr_info.const_token != null;
+            const is_volatile = ptr_info.volatile_token != null;
+            const is_allowzero = ptr_info.allowzero_token != null;
 
             const sentinel = try analyser.resolveOptionalIPValue(ptr_info.ast.sentinel, handle);
+
+            const address_space: std.lang.AddressSpace = if (ptr_info.ast.addrspace_node.unwrap()) |addrspace_node| blk: {
+                if (tree.nodeTag(addrspace_node) != .enum_literal) break :blk .generic;
+                const name = offsets.identifierTokenToNameSlice(&handle.tree, tree.nodeMainToken(addrspace_node));
+                break :blk std.meta.stringToEnum(std.lang.AddressSpace, name) orelse .generic;
+            } else .generic;
+
+            const alignment: u16 = if (ptr_info.ast.align_node.unwrap()) |align_node|
+                try analyser.resolveIntegerLiteral(u16, .of(align_node, handle)) orelse 0
+            else
+                0;
 
             const elem_ty = try analyser.resolveTypeOfNodeInternal(.of(ptr_info.ast.child_type, handle)) orelse return null;
             if (!elem_ty.is_type_val) return null;
 
-            return try Type.createPointerType(analyser, size, sentinel, is_const, elem_ty);
+            return try Type.createPointerType(analyser, elem_ty, sentinel, .{
+                .size = size,
+                .is_const = is_const,
+                .is_volatile = is_volatile,
+                .is_allowzero = is_allowzero,
+                .alignment = alignment,
+                .address_space = address_space,
+            });
         },
         .array_type,
         .array_type_sentinel,
@@ -2233,8 +2253,8 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
 
         .merge_error_sets => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
-            const lhs_index = try analyser.resolveErrorSetIPIndex(.of(lhs, handle)) orelse return null;
-            const rhs_index = try analyser.resolveErrorSetIPIndex(.of(rhs, handle)) orelse return null;
+            const lhs_index = try analyser.resolveErrorSetIPIndex(.of(lhs, handle)) orelse .unknown_type;
+            const rhs_index = try analyser.resolveErrorSetIPIndex(.of(rhs, handle)) orelse .unknown_type;
             const ip_index = try analyser.ip.errorSetMerge(lhs_index, rhs_index);
             return Type.fromIP(analyser, .type_type, ip_index);
         },
@@ -2253,7 +2273,7 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
                 try strings.put(analyser.gpa, index, {});
             }
             const names = try analyser.ip.getStringSlice(strings.keys());
-            const ip_index = try analyser.ip.get(.{ .error_set_type = .{ .owner_decl = .none, .names = names } });
+            const ip_index = try analyser.ip.get(.{ .error_set_type = .{ .owner_decl = .none, .names = names, .flags = .{ .has_unknown = false } } });
             return Type.fromIP(analyser, .type_type, ip_index);
         },
 
@@ -2643,40 +2663,67 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
         => {
             const loop: struct {
                 label_token: ?Ast.TokenIndex,
+                while_cond: ?Ast.Node.Index,
                 then_expr: Ast.Node.Index,
                 else_expr: Ast.Node.OptionalIndex,
             } = if (ast.fullWhile(tree, node)) |while_node|
                 .{
                     .label_token = while_node.label_token,
+                    .while_cond = while_node.ast.cond_expr,
                     .then_expr = while_node.ast.then_expr,
                     .else_expr = while_node.ast.else_expr,
                 }
             else if (ast.fullFor(tree, node)) |for_node|
                 .{
                     .label_token = for_node.label_token,
+                    .while_cond = null,
                     .then_expr = for_node.ast.then_expr,
                     .else_expr = for_node.ast.else_expr,
                 }
             else
                 unreachable;
 
-            const else_expr = loop.else_expr.unwrap() orelse return null;
+            var either: std.ArrayList(Type.TypeWithDescriptor) = .empty;
 
-            // TODO: peer type resolution based on `else` and all `break` statements
-            if (try analyser.resolveTypeOfNodeInternal(.of(else_expr, handle))) |else_type|
-                return else_type.withoutIPIndex(analyser);
+            if (loop.else_expr.unwrap()) |else_expr| {
+                if (try analyser.resolveTypeOfNodeInternal(.of(else_expr, handle))) |else_type| {
+                    try either.append(analyser.arena, .{
+                        .type = else_type.withoutIPIndex(analyser),
+                        .descriptor = "else",
+                    });
+                }
+            } else {
+                // Without an `else`, a loop yields `void` if it completes naturally.
+                // A `while` with a comptime `true` condition cannot complete this way.
+                const cond_is_true = if (loop.while_cond) |cond_expr| blk: {
+                    const ty = try analyser.resolveTypeOfNodeInternal(.of(cond_expr, handle)) orelse break :blk false;
+                    break :blk ty.ipIndex() == .bool_true;
+                } else false;
+                if (!cond_is_true) {
+                    try either.append(analyser.arena, .{
+                        .type = Type.fromIP(analyser, .void_type, .void_value),
+                        .descriptor = "completion",
+                    });
+                }
+            }
 
             var it: BreakIterator = .{
                 .walker = try .init(analyser.gpa, tree, loop.then_expr),
-                .label = if (loop.label_token) |token| offsets.identifierTokenToNameSlice(tree, token) else null,
+                .label = if (loop.label_token) |t| offsets.identifierTokenToNameSlice(tree, t) else null,
+                // Even if the loop has a label it can be targeted by an unlabeled break.
                 .allow_unlabeled = true,
             };
             defer it.walker.deinit(analyser.gpa);
-
             while (try it.next(analyser.gpa, tree)) |operand| {
-                if (try analyser.resolveTypeOfNodeInternal(.of(operand, handle))) |operand_type|
-                    return operand_type;
+                if (try analyser.resolveTypeOfNodeInternal(.of(operand, handle))) |operand_type| {
+                    try either.append(analyser.arena, .{
+                        .type = operand_type.withoutIPIndex(analyser),
+                        .descriptor = "break",
+                    });
+                }
             }
+
+            return Type.fromEither(analyser, either.items);
         },
         .block,
         .block_semicolon,
@@ -2812,10 +2859,13 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
             const name = offsets.identifierTokenToNameSlice(tree, name_token);
             const name_index = try analyser.ip.string_pool.getOrPutString(analyser.store.io, analyser.gpa, name);
 
-            const error_set_type = try analyser.ip.get(.{ .error_set_type = .{
-                .owner_decl = .none,
-                .names = try analyser.ip.getStringSlice(&.{name_index}),
-            } });
+            const error_set_type = try analyser.ip.get(.{
+                .error_set_type = .{
+                    .owner_decl = .none,
+                    .names = try analyser.ip.getStringSlice(&.{name_index}),
+                    .flags = .{ .has_unknown = false },
+                },
+            });
             const error_value = try analyser.ip.get(.{ .error_value = .{
                 .ty = error_set_type,
                 .error_tag_name = name_index,
@@ -2873,11 +2923,11 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
 
         .enum_literal => {
             const source_token = tree.tokenStart(tree.nodeMainToken(node));
-            const lineage = try ast.nodesOverlappingIndex(analyser.arena, tree, source_token);
-            defer analyser.arena.free(lineage);
+            const ancestors = try ast.nodesOverlappingIndex(analyser.arena, tree, source_token);
+            defer analyser.arena.free(ancestors);
 
             const tag = offsets.identifierTokenToNameSlice(tree, tree.nodeMainToken(node));
-            const decl, const type_maybe = (try analyser.lookupSymbolFieldInit(handle, tag, node, lineage[1..])) orelse return Type.fromIP(analyser, .enum_literal_type, null);
+            const decl, const type_maybe = (try analyser.lookupSymbolFieldInit(handle, tag, node, ancestors[1..])) orelse return Type.fromIP(analyser, .enum_literal_type, null);
             return type_maybe orelse decl.resolveType(analyser);
         },
 
@@ -2959,7 +3009,7 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
             return lhs_ty.withoutIPIndex(analyser);
         },
 
-        .array_cat => {
+        .cat => {
             const l_elem_idx, const r_elem_idx = tree.nodeData(node).node_and_node;
 
             var l_elem_ty = try analyser.resolveTypeOfNodeInternal(.of(l_elem_idx, handle)) orelse return null;
@@ -2975,7 +3025,10 @@ fn resolveTypeOfNodeUncached(analyser: *Analyser, options: ResolveOptions) Error
                 r_elem_ty = try r_elem_ty.instanceUnchecked(analyser);
                 var elem_ty = try analyser.resolveArrayCat(l_elem_ty, r_elem_ty) orelse return null;
                 elem_ty = try elem_ty.typeOf(analyser);
-                const pointer_ty = try Type.createPointerType(analyser, .one, .none, true, elem_ty);
+                const pointer_ty = try Type.createPointerType(analyser, elem_ty, .none, .{
+                    .size = .one,
+                    .is_const = true,
+                });
                 return try pointer_ty.instanceUnchecked(analyser);
             }
 
@@ -3176,11 +3229,10 @@ pub const Type = struct {
         /// - `[]const T`
         /// - `[*c]T`
         pointer: struct {
-            size: std.lang.Type.Pointer.Size,
+            elem_ty: *Type,
             /// `.none` means no sentinel, `.unknown_unknown` means unknown sentinel
             sentinel: InternPool.Index,
-            is_const: bool,
-            elem_ty: *Type,
+            flags: InternPool.Key.Pointer.Flags,
         },
 
         /// `[elem_count :sentinel]elem_ty`
@@ -3283,10 +3335,9 @@ pub const Type = struct {
 
         fn createPointer(
             analyser: *Analyser,
-            size: std.lang.Type.Pointer.Size,
-            sentinel: InternPool.Index,
-            is_const: bool,
             elem_ty: Type,
+            sentinel: InternPool.Index,
+            flags: InternPool.Key.Pointer.Flags,
         ) !Data {
             std.debug.assert(elem_ty.is_type_val);
             blk: {
@@ -3295,20 +3346,16 @@ pub const Type = struct {
                     .pointer_type = .{
                         .elem_type = elem_type,
                         .sentinel = try analyser.coerceIP(elem_type, sentinel) orelse break :blk,
-                        .flags = .{
-                            .size = size,
-                            .is_const = is_const,
-                        },
+                        .flags = flags,
                     },
                 });
                 return .{ .ip_index = .{ .type = .type_type, .index = index } };
             }
             return .{
                 .pointer = .{
-                    .size = size,
-                    .sentinel = sentinel,
-                    .is_const = is_const,
                     .elem_ty = try analyser.allocType(elem_ty),
+                    .sentinel = sentinel,
+                    .flags = flags,
                 },
             };
         }
@@ -3404,9 +3451,8 @@ pub const Type = struct {
             hasher.update(&.{@backingInt(data)});
             switch (data) {
                 .pointer => |info| {
-                    std.hash.autoHash(hasher, info.size);
+                    std.hash.autoHash(hasher, info.flags);
                     std.hash.autoHash(hasher, info.sentinel);
-                    std.hash.autoHash(hasher, info.is_const);
                     info.elem_ty.hashWithHasher(hasher);
                 },
                 .array => |info| {
@@ -3472,7 +3518,7 @@ pub const Type = struct {
             switch (a) {
                 .pointer => |a_type| {
                     const b_type = b.pointer;
-                    if (a_type.size != b_type.size) return false;
+                    if (a_type.flags != b_type.flags) return false;
                     if (a_type.sentinel != b_type.sentinel) return false;
                     if (!a_type.elem_ty.eql(b_type.elem_ty.*)) return false;
                 },
@@ -3662,11 +3708,8 @@ pub const Type = struct {
                     return t.data.resolveGeneric(analyser, bound_params, visiting);
                 },
                 .pointer => |info| {
-                    const size = info.size;
-                    const sentinel = info.sentinel;
-                    const is_const = info.is_const;
                     const elem_ty = try analyser.resolveGenericTypeInternal(info.elem_ty.*, bound_params, visiting);
-                    return try createPointer(analyser, size, sentinel, is_const, elem_ty);
+                    return try createPointer(analyser, elem_ty, info.sentinel, info.flags);
                 },
                 .array => |info| {
                     const elem_count = info.elem_count;
@@ -3762,13 +3805,12 @@ pub const Type = struct {
 
     fn createPointerType(
         analyser: *Analyser,
-        size: std.lang.Type.Pointer.Size,
-        sentinel: InternPool.Index,
-        is_const: bool,
         elem_ty: Type,
+        sentinel: InternPool.Index,
+        flags: InternPool.Key.Pointer.Flags,
     ) !Type {
         return .{
-            .data = try Data.createPointer(analyser, size, sentinel, is_const, elem_ty),
+            .data = try Data.createPointer(analyser, elem_ty, sentinel, flags),
             .is_type_val = true,
         };
     }
@@ -3918,29 +3960,39 @@ pub const Type = struct {
         var deduplicator: Deduplicator = .empty;
         defer deduplicator.deinit(arena);
 
-        const has_type_val = for (entries) |entry| {
-            if (entry.type.data == .compile_error) {
-                continue;
-            }
-            break entry.type.is_type_val;
-        } else entries[0].type.is_type_val;
+        var has_type_val: bool = false;
+        var has_useful_type: bool = false;
+        for (entries) |entry| {
+            if (entry.type.data == .compile_error) continue;
+            if (entry.type.data == .ip_index and entry.type.data.ip_index.type == .noreturn_type) continue;
+            if (entry.type.data == .ip_index and entry.type.data.ip_index.type == .undefined_type) continue;
+
+            has_useful_type = true;
+            if (entry.type.is_type_val) has_type_val = true;
+        }
 
         for (entries) |entry| {
+            if (has_useful_type) {
+                if (entry.type.data == .compile_error) continue;
+                if (entry.type.data == .ip_index and entry.type.data.ip_index.type == .noreturn_type) continue;
+                if (entry.type.data == .ip_index and entry.type.data.ip_index.type == .undefined_type) continue;
+            }
             try deduplicator.put(
                 arena,
                 .{ .type_data = entry.type.data, .descriptor = entry.descriptor },
                 {},
             );
-            if (entry.type.data == .compile_error) {
-                continue;
-            }
             if (entry.type.is_type_val != has_type_val) {
                 return null;
             }
         }
 
-        if (deduplicator.count() == 1)
-            return entries[0].type;
+        if (deduplicator.count() == 0) unreachable;
+
+        if (deduplicator.count() == 1) return .{
+            .data = deduplicator.keys()[0].type_data,
+            .is_type_val = has_type_val,
+        };
 
         return .{
             .data = .{ .either = try arena.dupe(Type.Data.EitherEntry, deduplicator.keys()) },
@@ -4394,7 +4446,7 @@ pub const Type = struct {
     fn pointerSize(self: Type, analyser: *Analyser) ?std.lang.Type.Pointer.Size {
         if (self.is_type_val) return null;
         return switch (self.data) {
-            .pointer => |info| info.size,
+            .pointer => |info| info.flags.size,
             .ip_index => |payload| switch (analyser.ip.indexToKey(payload.type)) {
                 .pointer_type => |pointer_info| pointer_info.flags.size,
                 else => null,
@@ -4411,7 +4463,7 @@ pub const Type = struct {
         if (self.is_type_val) return null;
         return switch (self.data) {
             .pointer => |info| {
-                if (info.size != size) return null;
+                if (info.flags.size != size) return null;
                 return info.elem_ty.*;
             },
             .ip_index => |payload| switch (analyser.ip.indexToKey(payload.type)) {
@@ -4534,14 +4586,16 @@ pub const Type = struct {
         }
     }
 
-    pub fn stringifyTypeOf(ty: Type, analyser: *Analyser, options: FormatOptions) error{OutOfMemory}![]const u8 {
+    /// Returns `null` if the type is unknown.
+    pub fn stringifyTypeOf(ty: Type, analyser: *Analyser, options: FormatOptions) error{OutOfMemory}!?[]const u8 {
         const typeof = try ty.typeOf(analyser);
+        if (typeof.ipIndex() == .unknown_type) return null;
         var aw: std.Io.Writer.Allocating = .init(analyser.arena);
         defer aw.deinit();
         rawStringify(typeof, &aw.writer, analyser, options) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         };
-        return aw.toOwnedSlice();
+        return try aw.toOwnedSlice();
     }
 
     pub fn stringifyTypeVal(ty: Type, analyser: *Analyser, options: FormatOptions) error{OutOfMemory}![]const u8 {
@@ -4573,7 +4627,7 @@ pub const Type = struct {
 
         switch (ty.data) {
             .pointer => |info| {
-                switch (info.size) {
+                switch (info.flags.size) {
                     .one => try writer.writeByte('*'),
                     .many => {
                         try writer.writeAll("[*");
@@ -4601,7 +4655,11 @@ pub const Type = struct {
                     },
                     .c => try writer.writeAll("[*c]"),
                 }
-                if (info.is_const) try writer.writeAll("const ");
+                if (info.flags.is_allowzero and info.flags.size != .c) try writer.writeAll("allowzero ");
+                if (info.flags.alignment != 0) try writer.print("align({d}) ", .{info.flags.alignment});
+                if (info.flags.address_space != .generic) try writer.print("addrspace(.{t}) ", .{info.flags.address_space});
+                if (info.flags.is_const) try writer.writeAll("const ");
+                if (info.flags.is_volatile) try writer.writeAll("volatile ");
                 try info.elem_ty.rawStringify(writer, analyser, options);
             },
             .array => |info| {
@@ -4874,7 +4932,10 @@ fn resolveLangrefType(analyser: *Analyser, type_str: []const u8) Error!?Type {
             elem_str = elem_str[6..];
         const elem_instance = try analyser.resolveLangrefType(elem_str) orelse return null;
         const elem_ty = try elem_instance.typeOf(analyser);
-        const pointer_ty = try Type.createPointerType(analyser, .one, .none, is_const, elem_ty);
+        const pointer_ty = try Type.createPointerType(analyser, elem_ty, .none, .{
+            .size = .one,
+            .is_const = is_const,
+        });
         return try pointer_ty.instanceUnchecked(analyser);
     }
 
@@ -4910,7 +4971,10 @@ fn resolveLangrefType(analyser: *Analyser, type_str: []const u8) Error!?Type {
             elem_str = elem_str[6..];
         const elem_instance = try analyser.resolveLangrefType(elem_str) orelse return null;
         const elem_ty = try elem_instance.typeOf(analyser);
-        const slice_ty = try Type.createPointerType(analyser, .slice, sentinel, is_const, elem_ty);
+        const slice_ty = try Type.createPointerType(analyser, elem_ty, sentinel, .{
+            .size = .slice,
+            .is_const = is_const,
+        });
         return try slice_ty.instanceUnchecked(analyser);
     }
 
@@ -5407,7 +5471,7 @@ pub fn getPositionContext(
             if (std.mem.startsWith(u8, tree.source[tok.loc.start..], "@\"")) {
                 tok.tag = .identifier;
                 tok.loc = .{ .start = tok.loc.start, .end = @min(line_loc.end, tree.tokenStart(current_token + 1)) };
-            } else if (std.mem.startsWith(u8, tree.source[tok.loc.start..], "@")) {
+            } else {
                 tok.tag = .builtin;
                 tok.loc = .{ .start = tok.loc.start, .end = tok.loc.start + 1 };
             }
@@ -6012,7 +6076,7 @@ pub const DeclWithHandle = struct {
         if (!self.isCaptureByRef()) return resolved_ty;
 
         const elem_ty = try resolved_ty.typeOf(analyser);
-        const pointer_ty = try Type.createPointerType(analyser, .one, .none, false, elem_ty);
+        const pointer_ty = try Type.createPointerType(analyser, elem_ty, .none, .{ .size = .one });
         return try pointer_ty.instanceUnchecked(analyser);
     }
 };
@@ -6359,13 +6423,14 @@ pub fn lookupSymbolFieldInit(
     node: Ast.Node.Index,
     ancestors: []const Ast.Node.Index,
 ) Error!?struct { DeclWithHandle, ?Type } {
-    var container_type = (try analyser.resolveExpressionType(
+    const tracy_zone = tracy.trace(@src());
+    defer tracy_zone.end();
+
+    const container_type = try analyser.resolveDeclLiteralExpressionType(
         handle,
         node,
         ancestors,
-    )) orelse return null;
-
-    if (container_type.is_type_val) return null;
+    ) orelse return null;
 
     const is_struct_init = switch (handle.tree.nodeTag(node)) {
         .struct_init_one,
@@ -6379,10 +6444,6 @@ pub fn lookupSymbolFieldInit(
         => true,
         else => false,
     };
-
-    container_type = try container_type.typeOf(analyser);
-    container_type = container_type.resolveDeclLiteralResultType();
-    container_type = try container_type.instanceUnchecked(analyser);
 
     if (is_struct_init) {
         const decl = try container_type.lookupSymbol(analyser, field_name) orelse return null;
@@ -6413,6 +6474,27 @@ pub fn lookupSymbolFieldInit(
     resolved_type = try resolved_type.instanceUnchecked(analyser);
     if (resolved_type.eql(container_type)) return .{ decl, null };
     return null;
+}
+
+pub fn resolveDeclLiteralExpressionType(
+    analyser: *Analyser,
+    handle: *DocumentStore.Handle,
+    node: Ast.Node.Index,
+    ancestors: []const Ast.Node.Index,
+) Error!?Type {
+    const tracy_zone = tracy.trace(@src());
+    defer tracy_zone.end();
+
+    var container_type = (try analyser.resolveExpressionType(
+        handle,
+        node,
+        ancestors,
+    )) orelse return null;
+    if (container_type.is_type_val) return null;
+    container_type = try container_type.typeOf(analyser);
+    container_type = container_type.resolveDeclLiteralResultType();
+    container_type = try container_type.instanceUnchecked(analyser);
+    return container_type;
 }
 
 pub fn resolveExpressionType(
@@ -6777,7 +6859,7 @@ pub fn resolveExpressionTypeFromAncestors(
             }
 
             switch (expr_ty.data) {
-                .pointer => |info| switch (info.size) {
+                .pointer => |info| switch (info.flags.size) {
                     .slice => {
                         var buffer: [2]Ast.Node.Index = undefined;
                         const array_init = tree.fullArrayInit(&buffer, node) orelse return null;
@@ -6857,43 +6939,6 @@ pub fn resolveExpressionTypeFromAncestors(
     }
 
     return null;
-}
-
-pub fn getSymbolEnumLiteral(
-    analyser: *Analyser,
-    handle: *DocumentStore.Handle,
-    source_index: usize,
-    name: []const u8,
-) Error!?struct { DeclWithHandle, ?Type } {
-    const tracy_zone = tracy.trace(@src());
-    defer tracy_zone.end();
-
-    const tree = &handle.tree;
-    const nodes = try ast.nodesOverlappingIndex(analyser.arena, tree, source_index);
-    if (nodes.len == 0) return null;
-    return try analyser.lookupSymbolFieldInit(handle, name, nodes[0], nodes[1..]);
-}
-
-pub fn resolveStructInitType(
-    analyser: *Analyser,
-    handle: *DocumentStore.Handle,
-    source_index: usize,
-) Error!?Type {
-    const tracy_zone = tracy.trace(@src());
-    defer tracy_zone.end();
-
-    const tree = &handle.tree;
-    const nodes = try ast.nodesOverlappingIndex(analyser.arena, tree, source_index);
-    if (nodes.len == 0) return null;
-    var ty = try analyser.resolveExpressionType(handle, nodes[0], nodes[1..]) orelse return null;
-    while (true) {
-        const unwrapped =
-            try analyser.resolveUnwrapErrorUnionType(ty, .payload) orelse
-            try analyser.resolveOptionalUnwrap(ty) orelse
-            break;
-        ty = unwrapped;
-    }
-    return ty;
 }
 
 /// Multiple when using branched types

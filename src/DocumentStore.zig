@@ -42,7 +42,7 @@ pub const Config = struct {
     environ_map: *const std.process.Environ.Map,
     zig_exe_path: ?[]const u8,
     zig_lib_dir: ?std.Build.Cache.Directory,
-    zig_cache_dir: switch (builtin.os.tag) {
+    zig_cache_dir: switch (builtin.target.os.tag) {
         .wasi => void,
         else => ?std.Build.Cache.Directory,
     },
@@ -948,7 +948,7 @@ pub fn loadDirectoryRecursive(store: *DocumentStore, directory_uri: Uri) LoadDir
     defer workspace_dir.close(store.io);
 
     var walker = try workspace_dir.walk(store.allocator);
-    defer walker.deinit();
+    defer walker.deinit(store.io);
 
     const getOrLoadHandleVoid = struct {
         fn getOrLoadHandleVoid(

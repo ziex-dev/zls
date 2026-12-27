@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     zig-flake.url = "github:silversquirl/zig-flake";
     zig-flake.inputs.nixpkgs.follows = "nixpkgs";
@@ -69,7 +69,7 @@
                 PACKAGE_DIR=${pkgs.callPackage ./deps.nix {}}
               '';
               buildPhase = ''
-                zig build install --system $PACKAGE_DIR -Dtarget=${target} -Doptimize=ReleaseSafe -Dversion-string=${zlsVersionFull} --color off --prefix $out
+                zig build install --system $PACKAGE_DIR -Dtarget=${target} -Doptimize=safe -Dversion-string=${zlsVersionFull} --color off --prefix $out
               '';
               checkPhase = ''
                 zig build test --system $PACKAGE_DIR -Dtarget=${target} -Dversion-string=${zlsVersionFull} --color off

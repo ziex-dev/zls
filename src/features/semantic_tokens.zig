@@ -46,7 +46,7 @@ pub const TokenType = enum(u32) {
     keywordLiteral,
 };
 
-pub const TokenModifiers = packed struct(u16) {
+pub const TokenModifiers = bitpack struct(u16) {
     declaration: bool = false,
     definition: bool = false,
     readonly: bool = false,
@@ -821,7 +821,7 @@ fn writeNodeTokens(builder: *Builder, node: Ast.Node.Index) Analyser.Error!void 
         .add,
         .add_wrap,
         .add_sat,
-        .array_cat,
+        .cat,
         .assign,
         .assign_bit_and,
         .assign_bit_or,

@@ -1867,6 +1867,18 @@ test "tagged union - tag" {
     });
 }
 
+test "tagged union - unknown field type" {
+    try testCompletion(
+        \\const UnknownType: type;
+        \\const U = union(enum) {
+        \\    alpha: UnknownType,
+        \\};
+        \\const foo: U = .<cursor>
+    , &.{
+        .{ .label = "alpha", .kind = .Field },
+    });
+}
+
 test "switch cases" {
     // Because current logic is to list all enums if all else fails,
     // the following tests include an extra enum to ensure that we're not just 'getting lucky'
@@ -3417,7 +3429,7 @@ test "function arguments of @Struct" {
         \\}
     , &.{
         .{ .label = "@\"extern\"", .kind = .EnumMember },
-        .{ .label = "@\"packed\"", .kind = .EnumMember },
+        .{ .label = "@\"bitpack\"", .kind = .EnumMember },
         .{ .label = "auto", .kind = .EnumMember },
     });
 }
@@ -3429,7 +3441,7 @@ test "function arguments of @Union" {
         \\}
     , &.{
         .{ .label = "@\"extern\"", .kind = .EnumMember },
-        .{ .label = "@\"packed\"", .kind = .EnumMember },
+        .{ .label = "@\"bitpack\"", .kind = .EnumMember },
         .{ .label = "auto", .kind = .EnumMember },
     });
 }
@@ -3769,6 +3781,9 @@ test "integer overflow in struct init field without lhs" {
 test "integer overflow in dot completions at beginning of file" {
     try testCompletion(
         \\.<cursor>
+    , &.{});
+    try testCompletion(
+        \\=&.<cursor>
     , &.{});
 }
 

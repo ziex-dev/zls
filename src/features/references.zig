@@ -95,9 +95,11 @@ fn labelReferences(
 }
 
 const Builder = struct {
-    locations: std.ArrayList(types.Location) = .empty,
+    reference_token_map: std.array_hash_map.Auto(*DocumentStore.Handle, std.ArrayList(Ast.TokenIndex)) = .empty,
     /// this is the declaration we are searching for
     target_symbol: Analyser.DeclWithHandle,
+    target_symbol_name: []const u8,
+    target_symbol_name_token: Ast.TokenIndex,
     /// the decl is local to a function, block, etc
     local_only_decl: bool,
     /// Whether the `target_symbol` has been added
@@ -108,15 +110,50 @@ const Builder = struct {
 
     fn add(self: *Builder, handle: *DocumentStore.Handle, token_index: Ast.TokenIndex) error{OutOfMemory}!void {
         if (self.target_symbol.handle == handle and
-            self.target_symbol.nameToken() == token_index)
+            self.target_symbol_name_token == token_index)
         {
             if (self.did_add_target_symbol) return;
             self.did_add_target_symbol = true;
         }
-        try self.locations.append(self.analyser.arena, .{
-            .uri = handle.uri.raw,
-            .range = offsets.tokenToRange(&handle.tree, token_index, self.encoding),
-        });
+        const gop = try self.reference_token_map.getOrPut(self.analyser.arena, handle);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.analyser.arena, token_index);
+    }
+
+    fn finish(self: *Builder) error{OutOfMemory}!std.ArrayList(types.Location) {
+        var locations: std.ArrayList(types.Location) = .empty;
+        var mappings: std.ArrayList(offsets.multiple.IndexToPositionMapping) = .empty;
+        var ranges: std.ArrayList(offsets.Range) = .empty;
+        for (self.reference_token_map.keys(), self.reference_token_map.values()) |ref_handle, tokens| {
+            try mappings.ensureTotalCapacity(self.analyser.arena, tokens.items.len * 2);
+            defer mappings.clearRetainingCapacity();
+            try ranges.ensureTotalCapacity(self.analyser.arena, tokens.items.len);
+            defer ranges.clearRetainingCapacity();
+            for (tokens.items) |token| {
+                const loc = offsets.tokenToLoc(&ref_handle.tree, token);
+                const range = ranges.addOneAssumeCapacity();
+                mappings.addManyAsArrayAssumeCapacity(2).* = .{ .{
+                    .output = &range.start,
+                    .source_index = loc.start,
+                }, .{
+                    .output = &range.end,
+                    .source_index = loc.end,
+                } };
+            }
+            offsets.multiple.indexToPositionWithMappings(
+                ref_handle.tree.source,
+                mappings.items,
+                self.encoding,
+            );
+            try locations.ensureUnusedCapacity(self.analyser.arena, ranges.items.len);
+            for (ranges.items) |range| {
+                locations.appendAssumeCapacity(.{
+                    .uri = ref_handle.uri.raw,
+                    .range = range,
+                });
+            }
+        }
+        return locations;
     }
 
     fn collectReferences(self: *Builder, handle: *DocumentStore.Handle, node: Ast.Node.Index) Analyser.Error!void {
@@ -124,25 +161,28 @@ const Builder = struct {
         defer tracy_zone.end();
 
         const arena = self.analyser.arena;
-        try referenceNode(self, handle, node);
+        try referenceNode(self, handle, node, &.{});
+        var ancestors: std.ArrayList(Ast.Node.Index) = .empty;
         var walker: ast.Walker = try .init(arena, &handle.tree, node);
         defer walker.deinit(arena);
-        while (try walker.nextIgnoreClose(arena, &handle.tree)) |child| {
-            try referenceNode(self, handle, child);
-        }
+        while (try walker.next(arena, &handle.tree)) |event| switch (event) {
+            .open => |n| {
+                try ancestors.insert(arena, 0, walker.parentNode());
+                try referenceNode(self, handle, n, ancestors.items);
+            },
+            .close => if (ancestors.items.len != 0) {
+                _ = ancestors.orderedRemove(0);
+            },
+        };
     }
 
     fn referenceNode(
         builder: *Builder,
         handle: *DocumentStore.Handle,
         node: Ast.Node.Index,
+        ancestors: []const Ast.Node.Index,
     ) Analyser.Error!void {
         const tree = &handle.tree;
-        const target_symbol_name = offsets.identifierTokenToNameSlice(
-            &builder.target_symbol.handle.tree,
-            builder.target_symbol.nameToken(),
-        );
-
         var candidate: Analyser.DeclWithHandle, const name_token = candidate: switch (tree.nodeTag(node)) {
             .identifier,
             .test_decl,
@@ -164,7 +204,7 @@ const Builder = struct {
                     if (std.zig.isPrimitive(name)) return;
                 }
 
-                if (!std.mem.eql(u8, name, target_symbol_name)) return;
+                if (!std.mem.eql(u8, name, builder.target_symbol_name)) return;
 
                 const candidate = try builder.analyser.lookupSymbolGlobal(
                     handle,
@@ -177,7 +217,7 @@ const Builder = struct {
                 if (builder.local_only_decl) return;
                 const lhs_node, const field_token = tree.nodeData(node).node_and_token;
                 const name = offsets.identifierTokenToNameSlice(tree, field_token);
-                if (!std.mem.eql(u8, name, target_symbol_name)) return;
+                if (!std.mem.eql(u8, name, builder.target_symbol_name)) return;
 
                 const lhs = try builder.analyser.resolveTypeOfNode(.of(lhs_node, handle)) orelse return;
                 const deref_lhs = try builder.analyser.resolveDerefType(lhs) orelse lhs;
@@ -197,39 +237,19 @@ const Builder = struct {
                 if (builder.local_only_decl) return;
                 var buffer: [2]Ast.Node.Index = undefined;
                 const struct_init = tree.fullStructInit(&buffer, node).?;
+
                 for (struct_init.ast.fields) |value_node| { // the node of `value` in `.name = value`
                     const name_token = tree.firstToken(value_node) - 2; // math our way two token indexes back to get the `name`
                     const name = offsets.identifierTokenToNameSlice(tree, name_token);
-                    if (!std.mem.eql(u8, name, target_symbol_name)) continue;
+                    if (!std.mem.eql(u8, name, builder.target_symbol_name)) continue;
 
-                    const nodes = switch (tree.nodeTag(node)) {
-                        .struct_init_dot,
-                        .struct_init_dot_comma,
-                        .struct_init_dot_two,
-                        .struct_init_dot_two_comma,
-                        => try ast.nodesOverlappingIndex(
-                            builder.analyser.arena,
-                            tree,
-                            tree.tokenStart(name_token),
-                        ),
-                        // if this isn't an anonymous struct the type can be determined from the `T{}` directly
-                        .struct_init_one,
-                        .struct_init_one_comma,
-                        .struct_init,
-                        .struct_init_comma,
-                        => &.{node},
-                        else => unreachable,
-                    };
-
-                    const candidate, _ = try builder.analyser.lookupSymbolFieldInit(
+                    const container_type = try builder.analyser.resolveDeclLiteralExpressionType(
                         handle,
-                        name,
-                        nodes[0],
-                        nodes[1..],
+                        node,
+                        ancestors,
                     ) orelse return;
+                    const candidate = try container_type.lookupSymbol(builder.analyser, name) orelse return;
 
-                    // if we get here then we know that the name of the field matched
-                    // and duplicate fields are invalid so just return early
                     break :candidate .{ candidate, name_token };
                 }
                 return;
@@ -238,8 +258,8 @@ const Builder = struct {
                 if (builder.local_only_decl) return;
                 const name_token = tree.nodeMainToken(node);
                 const name = offsets.identifierTokenToNameSlice(&handle.tree, name_token);
-                if (!std.mem.eql(u8, name, target_symbol_name)) return;
-                const candidate, _ = try builder.analyser.getSymbolEnumLiteral(handle, tree.tokenStart(name_token), name) orelse return;
+                if (!std.mem.eql(u8, name, builder.target_symbol_name)) return;
+                const candidate, _ = try builder.analyser.lookupSymbolFieldInit(handle, name, node, ancestors) orelse return;
                 break :candidate .{ candidate, name_token };
             },
             .global_var_decl,
@@ -252,7 +272,7 @@ const Builder = struct {
 
                 const alias_name_token = var_decl.ast.mut_token + 1;
                 const alias_name = offsets.identifierTokenToNameSlice(&handle.tree, alias_name_token);
-                if (!std.mem.eql(u8, alias_name, target_symbol_name)) return;
+                if (!std.mem.eql(u8, alias_name, builder.target_symbol_name)) return;
 
                 const init_node = var_decl.ast.init_node.unwrap() orelse return;
                 if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) return;
@@ -260,7 +280,7 @@ const Builder = struct {
                 if (tree.nodeTag(init_node) != .field_access) return;
                 const lhs_node, const field_token = tree.nodeData(init_node).node_and_token;
                 const field_name = offsets.identifierTokenToNameSlice(tree, field_token);
-                if (!std.mem.eql(u8, field_name, target_symbol_name)) return;
+                if (!std.mem.eql(u8, field_name, builder.target_symbol_name)) return;
 
                 const lhs = try builder.analyser.resolveTypeOfNode(.of(lhs_node, handle)) orelse return;
                 const deref_lhs = try builder.analyser.resolveDerefType(lhs) orelse lhs;
@@ -338,6 +358,11 @@ fn symbolReferences(
     var builder: Builder = .{
         .analyser = analyser,
         .target_symbol = target_symbol,
+        .target_symbol_name = offsets.identifierTokenToNameSlice(
+            &target_symbol.handle.tree,
+            target_symbol.nameToken(),
+        ),
+        .target_symbol_name_token = target_symbol.nameToken(),
         .local_only_decl = local_node != null,
         .resolve_aliases = resolve_aliases,
         .encoding = encoding,
@@ -366,7 +391,7 @@ fn symbolReferences(
         }
     }
 
-    return builder.locations;
+    return builder.finish();
 }
 
 fn gatherWorkspaceReferenceCandidates(
@@ -452,8 +477,8 @@ fn controlFlowReferences(
         .keyword_continue,
         .keyword_break,
         => {
-            const nodes = try ast.nodesOverlappingIndex(allocator, tree, handle.tree.tokenStart(kw_token));
-            defer allocator.free(nodes);
+            const ancestors = try ast.nodesOverlappingIndex(allocator, tree, handle.tree.tokenStart(kw_token));
+            defer allocator.free(ancestors);
 
             const maybe_label = blk: {
                 if (kw_token + 2 >= tree.tokens.len) break :blk null;
@@ -461,7 +486,7 @@ fn controlFlowReferences(
                 if (tree.tokenTag(kw_token + 2) != .identifier) break :blk null;
                 break :blk offsets.identifierTokenToNameSlice(tree, kw_token + 2);
             };
-            for (nodes) |node| switch (tree.nodeTag(node)) {
+            for (ancestors) |node| switch (tree.nodeTag(node)) {
                 .for_simple,
                 .@"for",
                 .while_cont,
@@ -510,10 +535,10 @@ fn controlFlowReferences(
 
             if (tag == .keyword_switch and maybe_label == null) return .empty;
 
-            const nodes = try ast.nodesOverlappingIndex(allocator, tree, tree.tokenStart(kw_token));
-            defer allocator.free(nodes);
+            const ancestors = try ast.nodesOverlappingIndex(allocator, tree, tree.tokenStart(kw_token));
+            defer allocator.free(ancestors);
 
-            var walker: ast.Walker = try .init(allocator, tree, nodes[0]);
+            var walker: ast.Walker = try .init(allocator, tree, ancestors[0]);
             defer walker.deinit(allocator);
 
             _ = try walker.nextIgnoreClose(allocator, tree);
@@ -778,7 +803,14 @@ fn referencesHandler(
             },
             .label_access, .label_decl => try Analyser.lookupLabel(handle, name, source_index),
             .enum_literal => blk: {
-                const decl, _ = try analyser.getSymbolEnumLiteral(handle, source_index, name) orelse break :blk null;
+                const ancestors = try ast.nodesOverlappingIndex(analyser.arena, &handle.tree, source_index);
+
+                const decl, _ = try analyser.lookupSymbolFieldInit(
+                    handle,
+                    name,
+                    ancestors[0],
+                    ancestors[1..],
+                ) orelse break :blk null;
                 break :blk decl;
             },
             .keyword => null,
